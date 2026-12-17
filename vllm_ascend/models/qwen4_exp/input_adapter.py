@@ -279,6 +279,10 @@ class Qwen4ExpPreparedInputAdapter:
             cmp_ratio=GBSA_COMPRESS_RATIO,
         )
         head_dim = int(layer.indexer.index_head_dim)
+        if head_dim != 128:
+            # CANN LightningIndexerV2Metadata only supports head_dim=128;
+            # the PyTorch reference selection does not need this schedule.
+            return
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")
