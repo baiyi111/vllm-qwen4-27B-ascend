@@ -1,0 +1,156 @@
+diff --git a/vllm_ascend/models/qwen4_exp/hc_fused.py b/vllm_ascend/models/qwen4_exp/hc_fused.py
+index cf213e90d..c02e59a78 100644
+--- a/vllm_ascend/models/qwen4_exp/hc_fused.py
++++ b/vllm_ascend/models/qwen4_exp/hc_fused.py
+@@ -40,6 +40,16 @@ class AscendTextGatedResidual(GatedResidual):
+         if not getattr(self, "_textgr_enabled", True):
+             return
+ 
++        hidden = int(self.config.hidden_size)
++        if not (256 <= hidden <= 4096 and hidden % 256 == 0):
++            self._textgr_enabled = False
++            logger.warning_once(
++                "CANN TextGatedResidual requires hidden_size in [256, 4096] "
++                "and divisible by 256, got %d; falling back to upstream HC.",
++                hidden,
++            )
++            return
++
+         # Keep the upstream implementation available when the optional CANN
+         # extension is absent.  The operator is registered by the import below.
+         try:
+diff --git a/vllm_ascend/models/qwen4_exp/input_adapter.py b/vllm_ascend/models/qwen4_exp/input_adapter.py
+index 2bd7ca210..3e309bc65 100644
+--- a/vllm_ascend/models/qwen4_exp/input_adapter.py
++++ b/vllm_ascend/models/qwen4_exp/input_adapter.py
+@@ -279,6 +279,10 @@ class Qwen4ExpPreparedInputAdapter:
+             cmp_ratio=GBSA_COMPRESS_RATIO,
+         )
+         head_dim = int(layer.indexer.index_head_dim)
++        if head_dim != 128:
++            # CANN LightningIndexerV2Metadata only supports head_dim=128;
++            # the PyTorch reference selection does not need this schedule.
++            return
+         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
+         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
+             raise ValueError("QSA prepared metadata requires compression ratio 4")
+diff --git a/vllm_ascend/models/qwen4_exp/lightning_indexer.py b/vllm_ascend/models/qwen4_exp/lightning_indexer.py
+index ba5a9fdc7..3bb3a345d 100644
+--- a/vllm_ascend/models/qwen4_exp/lightning_indexer.py
++++ b/vllm_ascend/models/qwen4_exp/lightning_indexer.py
+@@ -126,3 +126,74 @@ def qsa_select_paged_tokens_lightning_v2(
+         out[:rows, :packed_width],
+     )
+     return out
++
++def qsa_select_paged_tokens_reference(
++    query: torch.Tensor,
++    compressed_key_cache: torch.Tensor,
++    attn_metadata: QSAIndexerMetadataProtocol,
++    token_topk: int,
++    compress_ratio: int,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """PyTorch fallback for indexer head_dim != 128 (CANN op limit).
++
++    Mirrors the LightningIndexerV2 scoring/selection/expansion semantics:
++    score = sum_h max(q_h . k, 0) / sqrt(head_dim), top-k compressed groups,
++    then expand groups to tokens and append the compact causal tail.
++    """
++    rows = query.shape[0]
++    requests = attn_metadata.seq_lens.shape[0]
++    output_width = token_topk + compress_ratio - 1
++    if out is None:
++        out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
++    out.fill_(-1)
++    if not rows:
++        return out
++
++    block_topk = token_topk // compress_ratio
++    page_size = int(compressed_key_cache.shape[1])
++    head_dim = int(query.shape[2])
++    divisor = float(head_dim) ** 0.5
++    q = query.float()
++
++    token_to_req = attn_metadata.token_to_req[:rows].tolist()
++    logical_positions = attn_metadata.logical_positions[:rows].tolist()
++    seq_lens = attn_metadata.seq_lens[:requests].tolist()
++    block_table = attn_metadata.block_table[:requests]
++
++    for row in range(rows):
++        req = int(token_to_req[row])
++        if req < 0 or req >= requests:
++            continue
++        pos = int(logical_positions[row])
++        seq = int(seq_lens[req])
++        visible = min((pos + 1) // compress_ratio, seq // compress_ratio)
++        if visible <= 0:
++            continue
++        n_pages = (visible + page_size - 1) // page_size
++        pages = block_table[req, :n_pages].long()
++        keys = compressed_key_cache[pages].reshape(-1, head_dim)[:visible]
++        dots = q[row] @ keys.float().t()
++        scores = torch.clamp(dots, min=0).sum(dim=0) / divisor
++        k = min(block_topk, visible)
++        idx = torch.topk(scores, k, largest=True).indices
++        ar = torch.arange(compress_ratio, device=query.device, dtype=torch.long)
++        expanded = (idx.unsqueeze(1) * compress_ratio + ar).reshape(-1)
++        tail_start = ((pos + 1) // compress_ratio) * compress_ratio
++        tail_count = (pos + 1) - tail_start
++        if tail_count > 0:
++            tail = tail_start + torch.arange(
++                tail_count, device=query.device, dtype=torch.long
++            )
++            allidx = torch.cat([expanded, tail])
++        else:
++            allidx = expanded
++        allidx = allidx[:output_width]
++        allidx = torch.where(
++            allidx < seq, allidx, torch.full_like(allidx, -1)
++        ).to(torch.int32)
++        out[row, : allidx.numel()] = allidx
++    return out
++
++# P1: chunk-vectorized fallback override
++from .qsa_select_vec import qsa_select_paged_tokens_reference  # noqa: F401,E402
+diff --git a/vllm_ascend/models/qwen4_exp/qsa.py b/vllm_ascend/models/qwen4_exp/qsa.py
+index 8d3c48ee6..fdccc50ba 100644
+--- a/vllm_ascend/models/qwen4_exp/qsa.py
++++ b/vllm_ascend/models/qwen4_exp/qsa.py
+@@ -52,7 +52,11 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
+ 
+ from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
+ from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
+-from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
++from .lightning_indexer import (
++    QSAIndexerMetadataProtocol,
++    qsa_select_paged_tokens_lightning_v2,
++    qsa_select_paged_tokens_reference,
++)
+ from .topk_buffer import share_topk_buffer
+ 
+ if TYPE_CHECKING:
+@@ -456,6 +460,23 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
+         metadata: QSAIndexerMetadataProtocol,
+         out: torch.Tensor | None,
+     ) -> torch.Tensor:
++        if self.index_head_dim != 128:
++            logger.info_once(
++                "QSA indexer head_dim=%d unsupported by LightningIndexerV2; "
++                "using graph-safe Triton selection for decode "
++                "(reference for prefill).",
++                self.index_head_dim,
++            )
++            from .qsa_select_256 import qsa_select_paged_tokens_256
++
++            return qsa_select_paged_tokens_256(
++                query,
++                self.compressed_key_cache.kv_cache,
++                metadata,
++                self.token_topk,
++                self.compress_ratio,
++                out,
++            )
+         logger.info_once(
+             "QSA is using native request-batched LightningIndexerV2 through the CANN Torch interface (page_size=%d).",
+             self.compressed_key_cache.kv_cache.shape[1],

@@ -126,3 +126,74 @@ def qsa_select_paged_tokens_lightning_v2(
         out[:rows, :packed_width],
     )
     return out
+
+def qsa_select_paged_tokens_reference(
+    query: torch.Tensor,
+    compressed_key_cache: torch.Tensor,
+    attn_metadata: QSAIndexerMetadataProtocol,
+    token_topk: int,
+    compress_ratio: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """PyTorch fallback for indexer head_dim != 128 (CANN op limit).
+
+    Mirrors the LightningIndexerV2 scoring/selection/expansion semantics:
+    score = sum_h max(q_h . k, 0) / sqrt(head_dim), top-k compressed groups,
+    then expand groups to tokens and append the compact causal tail.
+    """
+    rows = query.shape[0]
+    requests = attn_metadata.seq_lens.shape[0]
+    output_width = token_topk + compress_ratio - 1
+    if out is None:
+        out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
+    out.fill_(-1)
+    if not rows:
+        return out
+
+    block_topk = token_topk // compress_ratio
+    page_size = int(compressed_key_cache.shape[1])
+    head_dim = int(query.shape[2])
+    divisor = float(head_dim) ** 0.5
+    q = query.float()
+
+    token_to_req = attn_metadata.token_to_req[:rows].tolist()
+    logical_positions = attn_metadata.logical_positions[:rows].tolist()
+    seq_lens = attn_metadata.seq_lens[:requests].tolist()
+    block_table = attn_metadata.block_table[:requests]
+
+    for row in range(rows):
+        req = int(token_to_req[row])
+        if req < 0 or req >= requests:
+            continue
+        pos = int(logical_positions[row])
+        seq = int(seq_lens[req])
+        visible = min((pos + 1) // compress_ratio, seq // compress_ratio)
+        if visible <= 0:
+            continue
+        n_pages = (visible + page_size - 1) // page_size
+        pages = block_table[req, :n_pages].long()
+        keys = compressed_key_cache[pages].reshape(-1, head_dim)[:visible]
+        dots = q[row] @ keys.float().t()
+        scores = torch.clamp(dots, min=0).sum(dim=0) / divisor
+        k = min(block_topk, visible)
+        idx = torch.topk(scores, k, largest=True).indices
+        ar = torch.arange(compress_ratio, device=query.device, dtype=torch.long)
+        expanded = (idx.unsqueeze(1) * compress_ratio + ar).reshape(-1)
+        tail_start = ((pos + 1) // compress_ratio) * compress_ratio
+        tail_count = (pos + 1) - tail_start
+        if tail_count > 0:
+            tail = tail_start + torch.arange(
+                tail_count, device=query.device, dtype=torch.long
+            )
+            allidx = torch.cat([expanded, tail])
+        else:
+            allidx = expanded
+        allidx = allidx[:output_width]
+        allidx = torch.where(
+            allidx < seq, allidx, torch.full_like(allidx, -1)
+        ).to(torch.int32)
+        out[row, : allidx.numel()] = allidx
+    return out
+
+# P1: chunk-vectorized fallback override
+from .qsa_select_vec import qsa_select_paged_tokens_reference  # noqa: F401,E402

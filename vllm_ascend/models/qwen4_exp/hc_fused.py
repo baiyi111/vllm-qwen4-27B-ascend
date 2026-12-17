@@ -40,6 +40,16 @@ class AscendTextGatedResidual(GatedResidual):
         if not getattr(self, "_textgr_enabled", True):
             return
 
+        hidden = int(self.config.hidden_size)
+        if not (256 <= hidden <= 4096 and hidden % 256 == 0):
+            self._textgr_enabled = False
+            logger.warning_once(
+                "CANN TextGatedResidual requires hidden_size in [256, 4096] "
+                "and divisible by 256, got %d; falling back to upstream HC.",
+                hidden,
+            )
+            return
+
         # Keep the upstream implementation available when the optional CANN
         # extension is absent.  The operator is registered by the import below.
         try:

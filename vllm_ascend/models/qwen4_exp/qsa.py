@@ -52,7 +52,11 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
-from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
+from .lightning_indexer import (
+    QSAIndexerMetadataProtocol,
+    qsa_select_paged_tokens_lightning_v2,
+    qsa_select_paged_tokens_reference,
+)
 from .topk_buffer import share_topk_buffer
 
 if TYPE_CHECKING:
@@ -456,6 +460,23 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         metadata: QSAIndexerMetadataProtocol,
         out: torch.Tensor | None,
     ) -> torch.Tensor:
+        if self.index_head_dim != 128:
+            logger.info_once(
+                "QSA indexer head_dim=%d unsupported by LightningIndexerV2; "
+                "using graph-safe Triton selection for decode "
+                "(reference for prefill).",
+                self.index_head_dim,
+            )
+            from .qsa_select_256 import qsa_select_paged_tokens_256
+
+            return qsa_select_paged_tokens_256(
+                query,
+                self.compressed_key_cache.kv_cache,
+                metadata,
+                self.token_topk,
+                self.compress_ratio,
+                out,
+            )
         logger.info_once(
             "QSA is using native request-batched LightningIndexerV2 through the CANN Torch interface (page_size=%d).",
             self.compressed_key_cache.kv_cache.shape[1],
